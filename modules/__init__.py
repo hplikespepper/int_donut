@@ -13,3 +13,4 @@
 # limitations under the License.
 from modules.qcnet_map_encoder import QCNetMapEncoder
 from modules.donut_layer import DonutLayer
+from modules.cross_attention_refiner import CrossAttentionRefiner

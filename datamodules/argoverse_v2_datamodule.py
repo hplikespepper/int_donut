@@ -25,7 +25,7 @@ class ArgoverseV2DataModule(pl.LightningDataModule):
     def __init__(self,
                  data_root: str,
                  batch_size: int,
-                 shuffle: bool = True,
+                 shuffle: bool = False,
                  num_workers: int = 0,
                  pin_memory: bool = True,
                  persistent_workers: bool = True,

@@ -1,0 +1,30 @@
+# Model checkpoints
+ckpt/
+ckpts/
+
+# Local data
+data/
+
+# Training and evaluation logs
+logs/
+lightning_logs/
+
+# Generated outputs and results
+outputs/
+result/
+results/
+
+# Evaluation benchmark artifacts
+eval_bench_data/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
+scripts/
+viz_donut/

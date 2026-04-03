@@ -64,7 +64,7 @@ class DonutLayer(nn.Module):
     def forward(
         self, x_pos, x_head, x_type, x_mask, x_batch, pred_step,
         pl_x, pl_pos, pl_head, pl_batch,
-        proposed=None, past=None, feature_input=None
+        proposed=None, past=None, feature_input=None, return_cache=False
     ):
         if past is not None:
             past_temps, past_pos, past_head, past_mask = past
@@ -104,23 +104,27 @@ class DonutLayer(nn.Module):
             edges_m = ModeAttention.create_edges(tok_mask)
 
         if self.training and self.edge_limit != 1:
-            max_edges = max(
-                edges_t.shape[1],
-                edges_l.shape[1],
-                edges_s.shape[1],
-                edges_m.shape[1],
-            )
+            all_edge_counts = []
+            if 't' in self.order:
+                all_edge_counts.append(edges_t.shape[1])
+            if 'r' in self.order:
+                all_edge_counts.append(edges_l.shape[1])
+            if 's' in self.order:
+                all_edge_counts.append(edges_s.shape[1])
+            if 'm' in self.order:
+                all_edge_counts.append(edges_m.shape[1])
+            max_edges = max(all_edge_counts)
             self.p2qe.update(max_edges)
             if self.p2qe.get_update_count() > min(10 / (1-self.edge_limit), 1000):
                 max_edge_count = int(self.p2qe.p_estimate())
-                if edges_t.shape[1] > max_edge_count:
+                if 't' in self.order and edges_t.shape[1] > max_edge_count:
                     edges_t = edges_t[:, :max_edge_count]
-                if edges_l.shape[1] > max_edge_count:
+                if 'r' in self.order and edges_l.shape[1] > max_edge_count:
                     edges_l = edges_l[:, :max_edge_count]
                     pl_rel = pl_rel[:max_edge_count]
-                if edges_s.shape[1] > max_edge_count:
+                if 's' in self.order and edges_s.shape[1] > max_edge_count:
                     edges_s = edges_s[:, :max_edge_count]
-                if edges_m.shape[1] > max_edge_count:
+                if 'm' in self.order and edges_m.shape[1] > max_edge_count:
                     edges_m = edges_m[:, :max_edge_count]
 
         temps = []
@@ -169,10 +173,20 @@ class DonutLayer(nn.Module):
             xs['pos'] = torch.cumsum(xs['pos'], dim=3)
             xs['head'] = torch.cumsum(0.3*torch.tanh(xs['head']), dim=3)
 
-        xs['scale'] = 1 + elu(xs['scale'])
-        xs['conc'] = 1 + elu(xs['conc'])
+        # clamp to prevent near-zero values that cause 1/x overflow downstream
+        xs['scale'] = (1 + elu(xs['scale'])).clamp(min=1e-4)
+        xs['conc'] = (1 + elu(xs['conc'])).clamp(min=1e-4)
 
         xs['pos'], xs['head'] = local_to_global(
             xs['pos'], xs['head'], tok_pos_m, tok_head_m)
+
+        if return_cache:
+            cache = {
+                'hidden': x,
+                'tok_pos': tok_pos,
+                'tok_head': tok_head,
+                'tok_mask': tok_mask,
+            }
+            return xs, past, cache
 
         return xs, past

@@ -18,7 +18,8 @@ from losses import LaplaceNLLLoss, VonMisesNLLLoss
 from copy import deepcopy
 from itertools import compress, chain
 
-from modules import QCNetMapEncoder, DonutLayer
+from modules import QCNetMapEncoder, DonutLayer, CrossAttentionRefiner
+from modules.mlp_refiner import MLPRefiner
 from layers import MLPLayer
 from metrics import Brier, MR, minADE, minFDE
 
@@ -84,6 +85,17 @@ class Donut(pl.LightningModule):
             lr,
             weight_decay,
             decay_epochs,
+            refine_mode='full',
+            ref_attn_order=None,
+            ref_attn_repetitions=None,
+            top1_cls_loss_weight=0.0,
+            top1_cls_loss_modes='cross_cache',
+            cross_cache_summary_cache='none',
+            cross_cache_reader='single',
+            cross_cache_residual='base',
+            cross_cache_scoring='base',
+            cross_cache_soft_target='none',
+            cross_cache_soft_target_tau=1.0,
             **kwargs):
         super().__init__()
         self.save_hyperparameters()
@@ -91,6 +103,28 @@ class Donut(pl.LightningModule):
         level_config = {
             'order': dec_attn_order,
             'repetitions': dec_attn_repetitions,
+            'radius_r': dec_radius_r,
+            'radius_s': dec_radius_s,
+            'edge_limit': edge_limit
+        }
+
+        # Derive refiner-specific config from refine_mode
+        if refine_mode == 'rep1':
+            ref_order = ref_attn_order or dec_attn_order
+            ref_reps = ref_attn_repetitions if ref_attn_repetitions is not None else 1
+        elif refine_mode == 'tm1':
+            ref_order = ref_attn_order or 'tm'
+            ref_reps = ref_attn_repetitions if ref_attn_repetitions is not None else 1
+        elif refine_mode in ('cross_cache', 'cross_recompute'):
+            ref_order = None
+            ref_reps = None
+        else:  # 'full', 'shared', 'mlp'
+            ref_order = ref_attn_order or dec_attn_order
+            ref_reps = ref_attn_repetitions if ref_attn_repetitions is not None else dec_attn_repetitions
+
+        refiner_level_config = {
+            'order': ref_order,
+            'repetitions': ref_reps,
             'radius_r': dec_radius_r,
             'radius_s': dec_radius_s,
             'edge_limit': edge_limit
@@ -107,6 +141,28 @@ class Donut(pl.LightningModule):
         self.num_modes = num_modes
         self.refine = int(refine)
         self.over_predict = int(over_predict)
+        self.refine_mode = refine_mode
+        self.cross_refine = refine_mode in ('cross_cache', 'cross_recompute')
+        self.cross_cache_summary_cache = cross_cache_summary_cache
+        self.cross_cache_reader = cross_cache_reader
+        self.cross_cache_residual = cross_cache_residual
+        self.cross_cache_scoring = cross_cache_scoring
+        self.cross_cache_soft_target = cross_cache_soft_target
+        self.cross_cache_soft_target_tau = float(cross_cache_soft_target_tau)
+        self.top1_cls_loss_weight = float(top1_cls_loss_weight)
+        self.top1_cls_loss_modes = {
+            mode.strip() for mode in top1_cls_loss_modes.split(',') if mode.strip()
+        }
+        if self.cross_refine and self.cross_cache_reader == 'dual' and self.cross_cache_summary_cache == 'none':
+            raise ValueError('cross_cache_reader="dual" requires cross_cache_summary_cache != "none"')
+        if self.cross_refine and self.cross_cache_soft_target != 'none' and self.cross_cache_scoring not in ('prior_delta', 'quality'):
+            raise ValueError('cross_cache_soft_target requires cross_cache_scoring in {"prior_delta", "quality"}')
+
+        proposer_has_prob_output = (
+            not self.refine or
+            (self.cross_refine and self.cross_cache_scoring == 'prior_delta') or
+            (self.cross_refine and self.cross_cache_residual == 'conf_gate')
+        )
 
         self.map_encoder = QCNetMapEncoder(
             hidden_dim=hidden_dim,
@@ -123,25 +179,62 @@ class Donut(pl.LightningModule):
             refine=False,
             has_feature_input=False,
             has_feature_output=self.refine,
-            has_prob_output=not self.refine,
+            has_prob_output=proposer_has_prob_output,
             **level_config,
             mode_config=mode_config
         )
         if self.refine:
-            self.refiner = DonutLayer(
-                hidden_dim=hidden_dim,
-                t_per_tok=t_per_tok,
-                type_count=10,
-                over_predict=self.over_predict,
-                refine=True,
-                has_feature_input=True,
-                has_feature_output=False,
-                has_prob_output=True,
-                **level_config,
-                mode_config=mode_config
-            )
-        self.to_pi = MLPLayer(input_dim=hidden_dim,
-                              hidden_dim=hidden_dim, output_dim=1)
+            if refine_mode == 'mlp':
+                self.refiner = MLPRefiner(
+                    hidden_dim=hidden_dim,
+                    t_per_tok=t_per_tok,
+                    over_predict=self.over_predict
+                )
+            elif self.cross_refine:
+                self.refiner = CrossAttentionRefiner(
+                    hidden_dim=hidden_dim,
+                    t_per_tok=t_per_tok,
+                    type_count=10,
+                    over_predict=self.over_predict,
+                    num_modes=num_modes,
+                    pred_steps=mode_config['pred_steps'],
+                    radius_r=dec_radius_r,
+                    radius_s=dec_radius_s,
+                    recompute_interactions=refine_mode == 'cross_recompute',
+                    reader_mode=self.cross_cache_reader,
+                    residual_mode=self.cross_cache_residual,
+                    scoring_mode=self.cross_cache_scoring,
+                )
+            else:
+                self.refiner = DonutLayer(
+                    hidden_dim=hidden_dim,
+                    t_per_tok=t_per_tok,
+                    type_count=10,
+                    over_predict=self.over_predict,
+                    refine=True,
+                    has_feature_input=True,
+                    has_feature_output=False,
+                    has_prob_output=True,
+                    **refiner_level_config,
+                    mode_config=mode_config
+                )
+                if refine_mode == 'shared':
+                    self.refiner.attentions = self.proposer.attentions
+        self.to_pi = None
+        self.to_pi_prior = None
+        self.to_pi_delta = None
+        self.to_pi_quality = None
+        if self.cross_refine and self.cross_cache_scoring == 'prior_delta':
+            self.to_pi_prior = MLPLayer(input_dim=hidden_dim,
+                                        hidden_dim=hidden_dim, output_dim=1)
+            self.to_pi_delta = MLPLayer(input_dim=hidden_dim,
+                                        hidden_dim=hidden_dim, output_dim=1)
+        elif self.cross_refine and self.cross_cache_scoring == 'quality':
+            self.to_pi_quality = MLPLayer(input_dim=hidden_dim,
+                                          hidden_dim=hidden_dim, output_dim=1)
+        else:
+            self.to_pi = MLPLayer(input_dim=hidden_dim,
+                                  hidden_dim=hidden_dim, output_dim=1)
 
         self.loss_fn_pos = LaplaceNLLLoss(reduction='none')
         self.loss_fn_head = VonMisesNLLLoss(reduction='none')
@@ -162,6 +255,45 @@ class Donut(pl.LightningModule):
             'train_Brier': Brier(max_guesses=num_modes),
             'train_MR': MR(max_guesses=num_modes),
         })
+
+    @staticmethod
+    def _masked_mean(value, mask):
+        mask = mask.to(value.dtype)
+        denom = mask.sum(dim=2, keepdim=True).clamp(min=1.0)
+        return (value * mask.unsqueeze(-1)).sum(dim=2, keepdim=True) / denom.unsqueeze(-1)
+
+    @staticmethod
+    def _masked_mean_scalar(value, mask):
+        mask = mask.to(value.dtype)
+        denom = mask.sum(dim=2, keepdim=True).clamp(min=1.0)
+        return (value * mask).sum(dim=2, keepdim=True) / denom
+
+    @staticmethod
+    def _masked_circular_mean(head, mask):
+        mask = mask.to(head.dtype)
+        sin_mean = Donut._masked_mean_scalar(torch.sin(head), mask)
+        cos_mean = Donut._masked_mean_scalar(torch.cos(head), mask)
+        return torch.atan2(sin_mean, cos_mean)
+
+    def _build_summary_cache(self, cache):
+        tok_mask = cache['tok_mask'].bool()
+        return {
+            'hidden': self._masked_mean(cache['hidden'], tok_mask),
+            'tok_pos': self._masked_mean(cache['tok_pos'], tok_mask),
+            'tok_head': self._masked_circular_mean(cache['tok_head'], tok_mask),
+            'tok_mask': tok_mask.any(dim=2, keepdim=True),
+        }
+
+    def _build_proposer_aux(self, xs):
+        if 'prob' not in xs:
+            return None
+        scale_feat = xs['scale'].mean(dim=-1).mean(dim=-1, keepdim=True)
+        conc_feat = xs['conc'].mean(dim=-1, keepdim=True)
+        return {
+            'prob_feat': xs['prob'],
+            'scale_feat': scale_feat,
+            'conc_feat': conc_feat,
+        }
 
     def forward(self, inp):
         """Run a forward pass.
@@ -212,13 +344,18 @@ class Donut(pl.LightningModule):
         x_type = x_type.reshape(num_agents, 1, 1)
 
         # encode history
-        xs, proposer_past = self.proposer(
+        xs, proposer_past, proposer_cache = self.proposer(
             x_pos[:, :, :-1], x_head[:, :, :-1],
             x_type, x_mask[:, :, :-1], x_batch, 0,
-            pl_x, pl_pos, pl_head, pl_batch
+            pl_x, pl_pos, pl_head, pl_batch,
+            return_cache=True
         )
+        proposer_summary_cache = None
+        if self.cross_refine and self.cross_cache_summary_cache != 'none':
+            proposer_summary_cache = self._build_summary_cache(proposer_cache)
 
-        if self.refine:
+        refiner_past = None
+        if self.refine and self.refine_mode not in ('mlp', 'cross_cache', 'cross_recompute'):
             xs, refiner_past = self.refiner(
                 x_pos[:, :, 1:], x_head[:, :, 1:],
                 x_type, x_mask[:, :, 1:], x_batch, 0,
@@ -231,6 +368,9 @@ class Donut(pl.LightningModule):
         x_pos = x_pos[:, :, -1:].repeat_interleave(self.num_modes, 1)
         x_head = x_head[:, :, -1:].repeat_interleave(self.num_modes, 1)
         x_mask = x_mask[:, :, -1:].repeat_interleave(self.num_modes, 1)
+        proposer_cache = self._repeat_cache_modes(proposer_cache, self.num_modes)
+        if proposer_summary_cache is not None:
+            proposer_summary_cache = self._repeat_cache_modes(proposer_summary_cache, self.num_modes)
 
         pred = [
             {
@@ -241,17 +381,27 @@ class Donut(pl.LightningModule):
             }
             for _ in range(self.refine + 1)
         ]
+        ref_score_feats = []
+        prop_score_feat = None
+        prop_pi = None
 
         for pred_step in range(1, num_pred+1):
-            xs, proposer_past = self.proposer(
+            xs, proposer_past, step_cache = self.proposer(
                 x_pos, x_head, x_type, x_mask, x_batch, pred_step,
                 pl_x, pl_pos, pl_head, pl_batch,
-                past=proposer_past
+                past=proposer_past,
+                return_cache=True
             )
+            proposer_cache = self._append_cache(proposer_cache, step_cache)
+            if self.cross_refine and self.cross_cache_summary_cache != 'none':
+                proposer_summary_cache = self._build_summary_cache(proposer_cache)
             pred[0]['pos'].append(xs['pos'])
             pred[0]['head'].append(xs['head'])
             pred[0]['scale'].append(xs['scale'])
-            pred[0]['conc'].append(1/xs['conc'])
+            pred[0]['conc'].append(1/xs['conc'].clamp(min=1e-4))
+            if 'prob' in xs and self.to_pi_prior is not None:
+                prop_score_feat = xs['prob'].squeeze(2)
+                prop_pi = self.to_pi_prior(prop_score_feat).squeeze(-1)
             x_mask = torch.ones_like(x_mask)
 
             x_pos = xs['pos'][:, :, :, :self.t_per_tok].detach()
@@ -262,16 +412,37 @@ class Donut(pl.LightningModule):
                 num_agents, self.num_modes, 1, self.t_per_tok)
 
             if self.refine:
-                xs, refiner_past = self.refiner(
-                    x_pos, x_head, x_type, x_mask, x_batch, pred_step,
-                    pl_x, pl_pos, pl_head, pl_batch,
-                    proposed=(xs['pos'], xs['head']),
-                    past=refiner_past, feature_input=xs['feats']
-                )
+                if self.refine_mode == 'mlp':
+                    xs = self.refiner(
+                        feature_input=xs['feats'],
+                        proposed=(xs['pos'], xs['head']),
+                        x_pos=x_pos,
+                        x_head=x_head,
+                    )
+                elif self.cross_refine:
+                    proposer_aux = self._build_proposer_aux(xs)
+                    xs = self.refiner(
+                        x_pos, x_head, x_type, x_mask, x_batch, pred_step,
+                        pl_x, pl_pos, pl_head, pl_batch,
+                        proposed=(xs['pos'], xs['head']),
+                        feature_input=xs['feats'],
+                        proposer_cache=proposer_cache,
+                        summary_cache=proposer_summary_cache,
+                        proposer_aux=proposer_aux,
+                    )
+                else:
+                    xs, refiner_past = self.refiner(
+                        x_pos, x_head, x_type, x_mask, x_batch, pred_step,
+                        pl_x, pl_pos, pl_head, pl_batch,
+                        proposed=(xs['pos'], xs['head']),
+                        past=refiner_past, feature_input=xs['feats']
+                    )
                 pred[1]['pos'].append(xs['pos'])
                 pred[1]['head'].append(xs['head'])
                 pred[1]['scale'].append(xs['scale'])
-                pred[1]['conc'].append(1/xs['conc'])
+                pred[1]['conc'].append(1/xs['conc'].clamp(min=1e-4))
+                if self.cross_refine:
+                    ref_score_feats.append(xs['score_feat'])
 
                 x_mask = torch.ones_like(x_mask)
                 x_pos = xs['pos'][:, :, :, :self.t_per_tok].detach()
@@ -281,7 +452,19 @@ class Donut(pl.LightningModule):
                 x_head = x_head.reshape(
                     num_agents, self.num_modes, 1, self.t_per_tok)
 
-        pi = self.to_pi(xs['prob']).squeeze(-1).squeeze(-1)
+        if self.cross_refine and self.cross_cache_scoring == 'prior_delta':
+            delta_pi = self.to_pi_delta(xs['prob_feat']).squeeze(-1)
+            if prop_pi is None:
+                raise ValueError('prior_delta scoring requires proposer logits')
+            pi = prop_pi + delta_pi
+        elif self.cross_refine and self.cross_cache_scoring == 'quality':
+            if not ref_score_feats:
+                raise ValueError('quality scoring requires refiner score features')
+            pooled_feat = torch.stack(ref_score_feats, dim=2).mean(dim=2)
+            pi = self.to_pi_quality(pooled_feat).squeeze(-1)
+        else:
+            prob_source = xs['prob_feat'] if self.cross_refine else xs['prob'].squeeze(2)
+            pi = self.to_pi(prob_source).squeeze(-1)
 
         for layer_pred in pred:
             for key, val in layer_pred.items():
@@ -300,6 +483,24 @@ class Donut(pl.LightningModule):
                 layer_pred['conc'][1] = 1 / (0.02 + layer_pred['conc'][1])
 
         return pred, pi
+
+    @staticmethod
+    def _repeat_cache_modes(cache, num_modes):
+        if cache['hidden'].shape[1] == num_modes:
+            return cache
+        out = {}
+        for key, value in cache.items():
+            out[key] = value.repeat_interleave(num_modes, dim=1)
+        return out
+
+    @staticmethod
+    def _append_cache(cache, step_cache):
+        return {
+            'hidden': torch.cat([cache['hidden'], step_cache['hidden']], dim=2),
+            'tok_pos': torch.cat([cache['tok_pos'], step_cache['tok_pos']], dim=2),
+            'tok_head': torch.cat([cache['tok_head'], step_cache['tok_head']], dim=2),
+            'tok_mask': torch.cat([cache['tok_mask'], step_cache['tok_mask']], dim=2),
+        }
 
     def compute_reg_loss(
         self,
@@ -418,8 +619,30 @@ class Donut(pl.LightningModule):
         cls_loss = cls_loss.sum() / cls_mask.sum().clamp_(min=1)
 
         losses['cls_loss'] = cls_loss
+        if self.cross_refine and self.cross_cache_soft_target != 'none':
+            if self.cross_cache_soft_target == 'nll':
+                score_target = nll
+            else:
+                fde = torch.linalg.norm(
+                    ref_pos[:, :, -1] - gt_pos[:, None, -1], dim=-1)
+                score_target = fde.detach()
+            soft_target = torch.softmax(
+                -score_target / max(self.cross_cache_soft_target_tau, 1e-6), dim=-1)
+            soft_rank_loss = -(soft_target * log_pi).sum(dim=-1)
+            soft_rank_loss = (
+                soft_rank_loss * cls_mask).sum() / cls_mask.sum().clamp_(min=1)
+            losses['soft_rank_loss'] = soft_rank_loss
 
-        losses['loss'] = sum(losses.values())
+        if (
+            self.top1_cls_loss_weight > 0 and
+            self.refine_mode in self.top1_cls_loss_modes
+        ):
+            top1_cls_loss = nn.functional.cross_entropy(pi, best_mode)
+            losses['top1_cls_loss'] = top1_cls_loss
+            losses['loss'] = sum(losses.values()) + \
+                self.top1_cls_loss_weight * top1_cls_loss
+        else:
+            losses['loss'] = sum(losses.values())
 
         return losses
 
@@ -503,7 +726,11 @@ class Donut(pl.LightningModule):
             nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.LayerNorm, nn.Embedding
         )
         for module_name, module in self.named_modules():
-            for param_name, param in module.named_parameters():
+            # Only consider parameters owned directly by this module. Recursive
+            # traversal creates alias names for shared submodules (e.g. shared
+            # proposer/refiner attentions) that are not present in the top-level
+            # named_parameters() output used below.
+            for param_name, param in module.named_parameters(recurse=False):
                 full_param_name = '%s.%s' % (
                     module_name, param_name) if module_name else param_name
                 if 'bias' in param_name:
@@ -553,6 +780,24 @@ class Donut(pl.LightningModule):
         parser.add_argument('--dec_attn_repetitions', type=int, default=2)
         parser.add_argument('--dec_radius_r', type=float, default=50)
         parser.add_argument('--dec_radius_s', type=float, default=50)
+        parser.add_argument('--refine_mode', type=str, default='full',
+                            choices=['full', 'rep1', 'tm1', 'shared', 'mlp',
+                                     'cross_cache', 'cross_recompute'])
+        parser.add_argument('--ref_attn_order', type=str, default=None)
+        parser.add_argument('--ref_attn_repetitions', type=int, default=None)
+        parser.add_argument('--top1_cls_loss_weight', type=float, default=0.0)
+        parser.add_argument('--top1_cls_loss_modes', type=str, default='cross_cache')
+        parser.add_argument('--cross_cache_summary_cache', type=str, default='none',
+                            choices=['none', 'mean_mode'])
+        parser.add_argument('--cross_cache_reader', type=str, default='single',
+                            choices=['single', 'dual'])
+        parser.add_argument('--cross_cache_residual', type=str, default='base',
+                            choices=['base', 'conf_gate', 'split_heads'])
+        parser.add_argument('--cross_cache_scoring', type=str, default='base',
+                            choices=['base', 'prior_delta', 'quality'])
+        parser.add_argument('--cross_cache_soft_target', type=str, default='none',
+                            choices=['none', 'nll', 'fde'])
+        parser.add_argument('--cross_cache_soft_target_tau', type=float, default=1.0)
         parser.add_argument('--lr', type=float, default=5e-4)
         parser.add_argument('--acc_batch_size', type=int, default=64)
         parser.add_argument('--weight_decay', type=float, default=1e-4)

@@ -17,16 +17,29 @@ from datamodules import ArgoverseV2DataModule
 from predictors import Donut
 from pathlib import Path
 import torch
+import json
+import time
 
+def count_parameters(model, only_trainable=True):
+    params = (
+        p for p in model.parameters() if p.requires_grad
+    ) if only_trainable else model.parameters()
+    total = sum(p.numel() for p in params)
+    # 友好展示：百万参数
+    print(f"Total params ({'trainable' if only_trainable else 'all'}): "
+          f"{total:,} ({total/1e6:.2f} M)")
+    return total
 
 def load_args():
 
     parser = ArgumentParser()
-    parser.add_argument('--name', type=str, default='donut')
+    parser.add_argument('--name', type=str, default='donut_baseline')
     parser.add_argument('--data_root', type=str, default='data/av2')
     parser.add_argument('--ckpt_root', type=str, default='ckpts')
-    parser.add_argument('--batch_size', type=int, default=8)
+    parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--num_workers', type=int, default=15)
+    parser.add_argument('--devices', type=int, default=1)
+    parser.add_argument('--result_file', type=str, default='')
     Donut.add_model_specific_args(parser)
     args = parser.parse_args()
     return args
@@ -39,6 +52,7 @@ if __name__ == '__main__':
     args = load_args()
 
     model = Donut(**vars(args))
+    total_params = count_parameters(model)          # 只算可训练参数
     datamodule = ArgoverseV2DataModule(**vars(args))
 
     ckpt_root = Path(args.ckpt_root) / args.name
@@ -52,7 +66,8 @@ if __name__ == '__main__':
             ))
         if len(ckpt_paths) > 0:
             ckpt_path = ckpt_paths[-1]
-            ckpt = torch.load(ckpt_path)
+            map_location = None if torch.cuda.is_available() else torch.device('cpu')
+            ckpt = torch.load(ckpt_path, map_location=map_location)
             model.load_state_dict(ckpt['state_dict'])
             print(f'Loaded checkpoint {ckpt_path}.')
         else:
@@ -62,5 +77,22 @@ if __name__ == '__main__':
         raise FileNotFoundError(
             f'Checkpoint directory {ckpt_root} does not exist.')
 
-    trainer = pl.Trainer()
-    trainer.validate(model, datamodule)
+    trainer = pl.Trainer(
+        accelerator='gpu' if torch.cuda.is_available() else 'cpu',
+        devices=args.devices,
+    )
+    start = time.time()
+    metrics = trainer.validate(model, datamodule)
+    elapsed = time.time() - start
+
+    if args.result_file and trainer.is_global_zero:
+        result = dict(metrics[0]) if metrics else {}
+        result['eval_time_sec'] = round(elapsed, 2)
+        result['gpu_peak_memory_MB'] = round(
+            torch.cuda.max_memory_allocated() / 1024 / 1024, 2
+        ) if torch.cuda.is_available() else 0.0
+        result['total_params'] = total_params
+        result_path = Path(args.result_file)
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(json.dumps(result, indent=2))
+        print(f'Saved eval results to {result_path}.')

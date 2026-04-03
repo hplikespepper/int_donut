@@ -34,6 +34,8 @@ def load_args():
     parser.add_argument('--devices', type=int, default=1)
     parser.add_argument('--nodes', type=int, default=1)
     parser.add_argument('--max_epochs', type=int, default=60)
+    parser.add_argument('--seed', type=int, default=0,
+                        help='Random seed for reproducibility.')
     Donut.add_model_specific_args(parser)
     args = parser.parse_args()
     return args
@@ -43,6 +45,9 @@ if __name__ == '__main__':
     torch.set_float32_matmul_precision('medium')
 
     args = load_args()
+
+    if args.seed is not None:
+        pl.seed_everything(args.seed, workers=True)
 
     model = Donut(**vars(args))
     datamodule = ArgoverseV2DataModule(**vars(args))
@@ -73,7 +78,10 @@ if __name__ == '__main__':
     acc_batches = args.acc_batch_size // total_batch_size
 
     trainer = pl.Trainer(devices=args.devices, num_nodes=args.nodes,
-                         strategy=DDPStrategy(gradient_as_bucket_view=True),
+                         strategy=DDPStrategy(
+                             gradient_as_bucket_view=True,
+                             find_unused_parameters=False,
+                         ),
                          callbacks=[checkpointer],
                          accumulate_grad_batches=acc_batches,
                          logger=logger,
